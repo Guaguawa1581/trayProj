@@ -51,7 +51,9 @@ Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{autoprograms}\{#AppName} 管理介面"; Filename: "{#ManagerExe}"
 
 [Run]
-Filename: "{#ManagerExe}"; Description: "開啟 {#AppName} 管理介面"; Flags: nowait postinstall
+; 管理介面要求系統管理員權限（app.manifest）。postinstall 預設以原本的非提升使用者執行，
+; 會因 CreateProcess 740 失敗，所以要沿用安裝程式的權限。
+Filename: "{#ManagerExe}"; Description: "開啟 {#AppName} 管理介面"; Flags: nowait postinstall runascurrentuser
 
 [UninstallRun]
 Filename: "{#ServiceExe}"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
@@ -91,12 +93,56 @@ begin
   end;
 end;
 
-{ 更新前：用舊版的服務程式停止服務並關閉所有管理介面，檔案才能被取代。 }
+function IsUnder(const Dir, Root: String): Boolean;
+var
+  D, R: String;
+begin
+  Result := False;
+  if Root = '' then Exit;
+  D := AddBackslash(Dir);
+  R := AddBackslash(Root);
+  Result := (Length(D) >= Length(R)) and (CompareText(Copy(D, 1, Length(R)), R) = 0);
+end;
+
+{ 服務帳戶 NT SERVICE\BackendTray 無法讀取使用者資料夾，裝在那裡服務會因「存取被拒」無法啟動。 }
+function InvalidInstallDirMessage(const Dir: String): String;
+var
+  ProfilesRoot: String;
+begin
+  Result := '';
+  ProfilesRoot := ExtractFileDir(GetEnv('PUBLIC'));  { 通常是 C:\Users }
+  if IsUnder(Dir, ProfilesRoot) or IsUnder(Dir, GetEnv('USERPROFILE')) then
+    Result := '不能安裝在使用者資料夾底下：' + #13#10 + Dir + #13#10#13#10 +
+      'Windows 服務帳戶沒有權限讀取這個位置，服務會無法啟動。' + #13#10 +
+      '請使用預設位置（' + ExpandConstant('{autopf}\{#AppName}') + '）或其他不在使用者資料夾內的路徑。';
+end;
+
+{ 在「選擇安裝位置」頁按下一步時檢查。 }
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Message: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    Message := InvalidInstallDirMessage(WizardDirValue);
+    if Message <> '' then
+    begin
+      SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
+end;
+
+{ 更新前：用舊版的服務程式停止服務並關閉所有管理介面，檔案才能被取代。
+  靜默安裝（/DIR=）或更新沿用舊位置時不會經過選擇位置頁，這裡再檢查一次。 }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Result := '';
+  Result := InvalidInstallDirMessage(ExpandConstant('{app}'));
+  if Result <> '' then
+    Exit;
   if FileExists(ExpandConstant('{#ServiceExe}')) then
   begin
     if not Exec(ExpandConstant('{#ServiceExe}'), 'stop-for-update', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
